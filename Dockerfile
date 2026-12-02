@@ -7,7 +7,7 @@
 FROM --platform=linux/amd64 python:3.11.18-slim-bookworm
 
 ARG PATRONI_VERSION=4.1.5
-ARG NUITKA_VERSION=4.3.4
+ARG NUITKA_VERSION=4.4
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
