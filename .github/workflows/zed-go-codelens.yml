@@ -1,0 +1,70 @@
+name: Zed Go CodeLens
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Upstream branch, tag or commit
+        required: true
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GOWORK: 'off'
+
+    steps:
+      - name: Checkout Go CodeLens
+        uses: actions/checkout@v4
+        with:
+          repository: johnny0x38e/go-codelens-for-zed
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Setup Rust
+        run: rustup toolchain install stable --profile minimal --target wasm32-wasip2
+
+      - name: Build WASM adapter
+        run: cargo +stable build --release --locked --target wasm32-wasip2
+
+      - name: Build language servers and package
+        run: |
+          for platform in windows linux; do
+            dir="dist/$platform-amd64"
+            mkdir -p "$dir/extension/go-codelens" "$dir/bin"
+            cp extension.toml "$dir/extension/go-codelens/"
+            cp target/wasm32-wasip2/release/go_codelens_for_zed.wasm \
+              "$dir/extension/go-codelens/extension.wasm"
+            cp LICENSE "$dir/"
+
+            binary=go-codelens-ls
+            if [ "$platform" = windows ]; then
+              binary="$binary.exe"
+            fi
+            sh scripts/build-server.sh "$platform" amd64 "$dir/bin/$binary"
+          done
+
+      - name: Upload Windows bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: zed-go-codelens-windows-amd64
+          path: dist/windows-amd64/
+          if-no-files-found: error
+
+      - name: Upload Linux bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: zed-go-codelens-linux-amd64
+          path: dist/linux-amd64/
+          if-no-files-found: error
