@@ -1,4 +1,4 @@
-ARG DEBIAN_RELEASE=bookworm
+ARG DEBIAN_RELEASE=trixie
 
 FROM buildpack-deps:${DEBIAN_RELEASE}
 
