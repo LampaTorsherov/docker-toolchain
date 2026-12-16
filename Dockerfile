@@ -1,4 +1,4 @@
-FROM debian:12
+FROM debian:13
 
 # Обновляем и устанавливаем ca-certificates
 RUN apt update && \
