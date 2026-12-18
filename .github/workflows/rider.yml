@@ -1,0 +1,130 @@
+name: Rider to GHCR
+run-name: Rider ${{ inputs.version }} • ${{ inputs.distribution }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      distribution:
+        description: Rider distribution (x64)
+        type: choice
+        required: true
+        default: windows-exe
+        options:
+          - windows-exe
+          - windows-zip
+          - linux-tar
+      version:
+        description: Stable version (latest or a number such as 2026.3.2)
+        type: string
+        required: true
+        default: latest
+
+permissions:
+  packages: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      DIST: ${{ inputs.distribution }}
+      REQUESTED: ${{ inputs.version }}
+    steps:
+      - name: Download and verify Rider
+        id: rider
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$DIST" in
+            windows-exe) key=windows;    suffix=exe ;;
+            windows-zip) key=windowsZip; suffix=win.zip ;;
+            linux-tar)   key=linux;      suffix=tar.gz ;;
+            *) echo "::error::Unsupported distribution"; exit 1 ;;
+          esac
+
+          fetch() {
+            curl --fail --location --silent --show-error --proto '=https' \
+              --connect-timeout 30 --retry 5 --retry-all-errors --output "$2" "$1"
+          }
+
+          version="$REQUESTED"
+          if [[ "$version" == latest ]]; then
+            fetch 'https://data.services.jetbrains.com/products/releases?code=RD&latest=true&type=release' release.json
+            version=$(jq -er '.RD[0].version' release.json)
+          fi
+          if [[ ! "$version" =~ ^[0-9]{4}\.[0-9]{1,2}(\.[0-9]{1,3}){0,2}$ ]]; then
+            echo "::error::Expected latest or a numeric Rider version"
+            exit 1
+          fi
+
+          if [[ "$REQUESTED" == latest ]]; then
+            url=$(jq -er --arg k "$key" '.RD[0].downloads[$k].link' release.json)
+            checksum=$(jq -er --arg k "$key" '.RD[0].downloads[$k].checksumLink' release.json)
+          else
+            url="https://download.jetbrains.com/rider/JetBrains.Rider-$version.$suffix"
+            checksum="$url.sha256"
+          fi
+          file=${url##*/}
+          [[ "$file" =~ ^[A-Za-z0-9][A-Za-z0-9._-]+$ ]]
+          echo "Downloading $url"
+          fetch "$checksum" checksum.txt
+          sha=$(awk 'NR == 1 {print tolower($1)}' checksum.txt)
+          if [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid JetBrains checksum"
+            exit 1
+          fi
+
+          mkdir -p payload/export
+          cd payload/export
+          fetch "$url" "$file"
+          printf '%s  %s\n' "$sha" "$file" > "$file.sha256"
+          sha256sum --check "$file.sha256"
+          {
+            echo "version=$version"
+            echo "file=$file"
+            echo "sha=$sha"
+            echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/rider"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build scratch image and publish to GHCR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ${{ steps.rider.outputs.image }}
+          VERSION: ${{ steps.rider.outputs.version }}
+          FILE: ${{ steps.rider.outputs.file }}
+          SHA256: ${{ steps.rider.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ref="$IMAGE:$VERSION-$DIST"
+          tags=(--tag "$ref")
+          if [[ "$REQUESTED" == latest ]]; then
+            tags+=(--tag "$IMAGE:latest-$DIST")
+          fi
+
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform linux/amd64 --push --provenance=false \
+            "${tags[@]}" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --file - payload <<'DOCKERFILE'
+          FROM scratch
+          COPY export/ /export/
+          DOCKERFILE
+
+          {
+            printf '### Rider %s (%s)\n\n' "$VERSION" "$DIST"
+            printf 'Image: `%s`\n\n' "$ref"
+            if [[ "$REQUESTED" == latest ]]; then
+              printf 'Alias: `%s:latest-%s`\n\n' "$IMAGE" "$DIST"
+            fi
+            printf 'File: `/export/%s`\n\nSHA-256: `%s`\n\n' "$FILE" "$SHA256"
+            echo '#### Extract with PowerShell (Docker in Linux container mode)'
+            echo '```powershell'
+            printf 'docker pull %s\n' "$ref"
+            printf '$cid = docker create %s /unused\n' "$ref"
+            echo 'docker cp "${cid}:/export/." .'
+            echo 'docker rm $cid'
+            printf 'Get-FileHash -Algorithm SHA256 ./%s\n' "$FILE"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
