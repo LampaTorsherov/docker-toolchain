@@ -1,0 +1,171 @@
+name: .NET SDK ZIPs to GHCR
+on:
+  workflow_dispatch:
+    inputs:
+      first:
+        description: First SDK or channel (inclusive)
+        required: true
+        type: string
+        default: '8.0'
+      last:
+        description: Last SDK or channel (inclusive)
+        required: true
+        type: string
+        default: '10.0'
+      selection:
+        description: Stable Windows x64 SDKs within the range
+        type: choice
+        required: true
+        default: latest-per-channel
+        options: [latest-per-channel, all]
+
+permissions: {}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        shell: python
+        env:
+          FIRST: ${{ inputs.first }}
+          LAST: ${{ inputs.last }}
+          MODE: ${{ inputs.selection }}
+        run: |
+          import json, os, re, subprocess
+          from urllib.parse import urlparse
+
+          def get(url):
+              return json.loads(subprocess.check_output([
+                  'curl','-fsSL','--proto','=https','--retry','5','--retry-all-errors',url]))
+          def parts(s):
+              return tuple(map(int, s.split('.')))
+          def bound(key, end):
+              s = os.environ[key].strip()
+              if not re.fullmatch(r'[0-9]+(?:\.[0-9]+){0,2}', s):
+                  raise ValueError('Use 8, 8.0 or 8.0.100')
+              v = parts(s)
+              return v + (end,) * (3-len(v))
+
+          lo, hi = bound('FIRST',0), bound('LAST',10**9)
+          if lo > hi:
+              raise ValueError('Reversed range')
+          root = 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/'
+          found = {}
+          for channel in get(root+'releases-index.json')['releases-index']:
+              name = channel['channel-version']
+              if not re.fullmatch(r'[0-9]+\.[0-9]+',name) or not lo[:2] <= parts(name) <= hi[:2]:
+                  continue
+              for release in get(channel['releases.json'])['releases']:
+                  for sdk in release.get('sdks') or [release.get('sdk')]:
+                      if not sdk or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',sdk['version']):
+                          continue
+                      v = parts(sdk['version'])
+                      if not lo <= v <= hi:
+                          continue
+                      for f in sdk['files']:
+                          url = f['url']
+                          if f['rid'] != 'win-x64' or not urlparse(url).path.endswith('.zip'):
+                              continue
+                          digest = f['hash'].lower()
+                          if not re.fullmatch('[a-f0-9]{128}',digest):
+                              raise ValueError('Missing SHA-512 for '+sdk['version'])
+                          found[v] = [sdk['version'],url,digest]
+          versions = sorted(found)
+          if os.environ['MODE'] == 'latest-per-channel':
+              versions = list({v[:2]:v for v in versions}.values())
+          if not versions:
+              raise ValueError('No stable win-x64 SDK ZIPs in this range')
+          batches = [{'items':[found[v] for v in versions[i:i+8]],'part':i//8+1}
+                     for i in range(0,len(versions),8)]
+          print([found[v][0] for v in versions])
+          with open(os.environ['GITHUB_OUTPUT'],'a') as out:
+              print('matrix='+json.dumps({'include':batches},separators=(',',':')),file=out)
+
+  publish:
+    needs: plan
+    name: Publish part ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    strategy:
+      max-parallel: 4
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Download and verify SDK ZIPs
+        shell: python
+        env:
+          ITEMS: ${{ toJSON(matrix.items) }}
+        run: |
+          import hashlib, json, os, pathlib, subprocess
+          dest = pathlib.Path('payload/export')
+          dest.mkdir(parents=True)
+          for version,url,digest in json.loads(os.environ['ITEMS']):
+              path = dest / ('dotnet-sdk-'+version+'-win-x64.zip')
+              print(path,flush=True)
+              subprocess.run(['curl','-fsSL','--proto','=https','--retry','5','--retry-all-errors',
+                              '-o',str(path),url],check=True)
+              with path.open('rb') as src:
+                  if hashlib.file_digest(src,'sha512').hexdigest() != digest:
+                      raise ValueError('SHA-512 mismatch: '+version)
+              path.with_suffix('.zip.sha512').write_text(digest)
+      - name: Add offline extractor and push scratch image
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          cat > payload/export/install.ps1 <<'PS'
+          param([string]$Root = 'C:\netsdk')
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          New-Item -ItemType Directory -Force -Path $Root | Out-Null
+          foreach ($zip in (Get-ChildItem -LiteralPath $PSScriptRoot -Filter 'dotnet-sdk-*-win-x64.zip' -File)) {
+              if ($zip.Name -notmatch '^dotnet-sdk-([0-9]+\.[0-9]+\.[0-9]+)-win-x64\.zip$') { continue }
+              $v = $Matches[1]
+              $target = Join-Path $Root $v
+              if (Test-Path -LiteralPath $target) {
+                  Write-Warning "Already exists, skipping $target"
+                  continue
+              }
+              $expected = (Get-Content -LiteralPath ($zip.FullName + '.sha512') -Raw).Trim()
+              if ((Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA512).Hash -ne $expected) {
+                  throw "SHA-512 mismatch for $v"
+              }
+              $tmp = Join-Path $Root ([guid]::NewGuid().ToString())
+              try {
+                  [IO.Compression.ZipFile]::ExtractToDirectory($zip.FullName, $tmp)
+                  $list = & (Join-Path $tmp 'dotnet.exe') --list-sdks
+                  if ($LASTEXITCODE -ne 0 -or !($list -match ('^' + [regex]::Escape($v) + ' '))) {
+                      throw "SDK verification failed for $v"
+                  }
+                  [IO.Directory]::Move($tmp,$target)
+                  Write-Host "Rider CLI: $target\dotnet.exe"
+              } finally {
+                  if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+              }
+          }
+          PS
+          ref="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/dotnet-sdk:win-x64-run${GITHUB_RUN_ID}-part${PART}"
+          printf '%s' "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --push --platform linux/amd64 --provenance=false -t "$ref" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            -f - payload <<'DOCKER'
+          FROM scratch
+          COPY export/ /export/
+          DOCKER
+          {
+            echo "### Windows x64 SDKs — part $PART"
+            printf -- '- %s\n' payload/export/*.zip
+            echo
+            echo '```powershell'
+            printf 'docker pull %s\n' "$ref"
+            printf '$cid = docker create %s /unused\n' "$ref"
+            echo 'docker cp "${cid}:/export/." .'
+            echo 'docker rm $cid'
+            echo '.\install.ps1'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
