@@ -1,0 +1,169 @@
+name: JetBrains OSS to GHCR
+run-name: ${{ inputs.product }} OSS ${{ inputs.version }} • ${{ inputs.distribution }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      product:
+        description: OSS product
+        type: choice
+        required: true
+        default: idea
+        options:
+          - idea
+          - pycharm
+      version:
+        description: Stable version (latest or a number such as 2026.3.2)
+        type: string
+        required: true
+        default: latest
+      distribution:
+        description: Distribution (x64)
+        type: choice
+        required: true
+        default: windows-exe
+        options:
+          - windows-exe
+          - windows-zip
+          - linux-tar
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PRODUCT: ${{ inputs.product }}
+      REQUESTED: ${{ inputs.version }}
+      DIST: ${{ inputs.distribution }}
+      UPSTREAM: JetBrains/intellij-community
+    steps:
+      - name: Download and verify OSS build
+        id: oss
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          case "$PRODUCT" in
+            idea|pycharm) ;;
+            *) echo "::error::Unsupported product"; exit 1 ;;
+          esac
+          case "$DIST" in
+            windows-exe) suffix=exe ;;
+            windows-zip) suffix=win.zip ;;
+            linux-tar)   suffix=tar.gz ;;
+            *) echo "::error::Unsupported distribution"; exit 1 ;;
+          esac
+
+          version_re='^[0-9]{4}\.[0-9]{1,2}(\.[0-9]{1,3}){0,2}$'
+          if [[ "$REQUESTED" == latest ]]; then
+            # Select the greatest numeric version for this product,
+            # not the repository-wide latest release or newest date.
+            gh api --paginate "repos/$UPSTREAM/releases?per_page=100" |
+              jq -se --arg p "$PRODUCT" --arg re "$version_re" '
+                [.[][]
+                  | select(.draft == false and .prerelease == false)
+                  | select(.tag_name | startswith($p + "/"))
+                  | select(.tag_name | split("/")[1] | test($re))]
+                | max_by(.tag_name | split("/")[1] | split(".") | map(tonumber))
+                // error("No stable release found for " + $p)
+              ' > release.json
+          elif [[ "$REQUESTED" =~ $version_re ]]; then
+            gh api "repos/$UPSTREAM/releases/tags/$PRODUCT%2F$REQUESTED" > release.json
+          else
+            echo "::error::Expected latest or a numeric version"
+            exit 1
+          fi
+
+          tag=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name' release.json)
+          version=${tag#*/}
+          [[ "$tag" == "$PRODUCT/$version" && "$version" =~ $version_re ]]
+          if [[ "$REQUESTED" != latest && "$version" != "$REQUESTED" ]]; then
+            echo "::error::Unexpected release version"; exit 1
+          fi
+
+          file="$PRODUCT-$version.$suffix"
+          if ! jq -e --arg f "$file" '
+            .assets[] | select(.name == $f and .state == "uploaded")
+          ' release.json > asset.json; then
+            echo "::error::Asset $file not found in $tag"
+            jq -r '.assets[].name' release.json
+            exit 1
+          fi
+
+          url=$(jq -er '.browser_download_url' asset.json)
+          digest=$(jq -r '.digest // ""' asset.json)
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Missing or invalid GitHub SHA-256 digest"
+            exit 1
+          fi
+          sha=${digest#sha256:}
+
+          mkdir -p payload/export
+          cd payload/export
+          echo "Downloading $url"
+          curl --fail --location --silent --show-error \
+            --proto '=https' --proto-redir '=https' \
+            --connect-timeout 30 --retry 5 --retry-all-errors \
+            --output "$file" "$url"
+          printf '%s  %s\n' "$sha" "$file" > "$file.sha256"
+          sha256sum --check "$file.sha256"
+
+          {
+            echo "version=$version"
+            echo "file=$file"
+            echo "sha=$sha"
+            echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$PRODUCT-oss"
+            echo "release=https://github.com/$UPSTREAM/releases/tag/$tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build scratch image and publish to GHCR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ${{ steps.oss.outputs.image }}
+          VERSION: ${{ steps.oss.outputs.version }}
+          FILE: ${{ steps.oss.outputs.file }}
+          SHA256: ${{ steps.oss.outputs.sha }}
+          RELEASE: ${{ steps.oss.outputs.release }}
+        run: |
+          set -euo pipefail
+          ref="$IMAGE:$VERSION-$DIST"
+          tags=(--tag "$ref")
+          if [[ "$REQUESTED" == latest ]]; then
+            tags+=(--tag "$IMAGE:latest-$DIST")
+          fi
+
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform linux/amd64 --push --provenance=false \
+            "${tags[@]}" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.url=$RELEASE" \
+            --file - payload <<'DOCKERFILE'
+          FROM scratch
+          COPY export/ /export/
+          DOCKERFILE
+
+          {
+            printf '### %s OSS %s (%s)\n\n' "$PRODUCT" "$VERSION" "$DIST"
+            printf 'Upstream: %s\n\n' "$RELEASE"
+            printf 'Image: `%s`\n\n' "$ref"
+            if [[ "$REQUESTED" == latest ]]; then
+              printf 'Alias: `%s:latest-%s`\n\n' "$IMAGE" "$DIST"
+            fi
+            printf 'File: `/export/%s`\n\nSHA-256: `%s`\n\n' "$FILE" "$SHA256"
+            echo '#### Extract with PowerShell (Docker in Linux container mode)'
+            echo '```powershell'
+            printf 'docker pull %s\n' "$ref"
+            printf '$cid = docker create %s /unused\n' "$ref"
+            echo 'docker cp "${cid}:/export/." .'
+            echo 'docker rm $cid'
+            printf 'Get-FileHash -Algorithm SHA256 ./%s\n' "$FILE"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
